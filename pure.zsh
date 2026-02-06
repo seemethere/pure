@@ -92,6 +92,13 @@ prompt_pure_preexec() {
 		fi
 	fi
 
+	# Detect when Sapling is performing pull/push.
+	local -H MATCH MBEGIN MEND match mbegin mend
+	if [[ $2 =~ ^sl\ (.*\ )?(pull|push)(\ .*)?$ ]]; then
+		# Flush async jobs to avoid conflicts with user issued pull/push.
+		async_flush_jobs 'prompt_pure'
+	fi
+
 	typeset -g prompt_pure_cmd_timestamp=$EPOCHSECONDS
 
 	# Shows the current directory and executed command in the title while a process is active.
@@ -123,10 +130,14 @@ prompt_pure_preprompt_render() {
 
 	unset prompt_pure_async_render_requested
 
-	# Set color for Git branch/dirty status and change color if dirty checking has been delayed.
-	local git_color=$prompt_pure_colors[git:branch]
-	local git_dirty_color=$prompt_pure_colors[git:dirty]
-	[[ -n ${prompt_pure_git_last_dirty_check_timestamp+x} ]] && git_color=$prompt_pure_colors[git:branch:cached]
+	# Determine VCS type for color selection (sl or git, default to git).
+	typeset -gA prompt_pure_vcs_info
+	local vcs_type=${prompt_pure_vcs_info[vcs]:-git}
+
+	# Set color for VCS branch/dirty status and change color if dirty checking has been delayed.
+	local vcs_color=$prompt_pure_colors[${vcs_type}:branch]
+	local vcs_dirty_color=$prompt_pure_colors[${vcs_type}:dirty]
+	[[ -n ${prompt_pure_git_last_dirty_check_timestamp+x} ]] && vcs_color=$prompt_pure_colors[${vcs_type}:branch:cached]
 
 	# Initialize the preprompt array.
 	local -a preprompt_parts
@@ -142,22 +153,21 @@ prompt_pure_preprompt_render() {
 	# Set the path.
 	preprompt_parts+=('%F{${prompt_pure_colors[path]}}%~%f')
 
-	# Git branch and dirty status info.
-	typeset -gA prompt_pure_vcs_info
+	# VCS branch and dirty status info.
 	if [[ -n $prompt_pure_vcs_info[branch] ]]; then
-		preprompt_parts+=("%F{$git_color}"'${prompt_pure_vcs_info[branch]}'"%F{$git_dirty_color}"'${prompt_pure_git_dirty}%f')
+		preprompt_parts+=("%F{$vcs_color}"'${prompt_pure_vcs_info[branch]}'"%F{$vcs_dirty_color}"'${prompt_pure_git_dirty}%f')
 	fi
-	# Git action (for example, merge).
+	# VCS action (for example, merge, rebase).
 	if [[ -n $prompt_pure_vcs_info[action] ]]; then
-		preprompt_parts+=("%F{$prompt_pure_colors[git:action]}"'$prompt_pure_vcs_info[action]%f')
+		preprompt_parts+=("%F{$prompt_pure_colors[${vcs_type}:action]}"'$prompt_pure_vcs_info[action]%f')
 	fi
-	# Git pull/push arrows.
+	# VCS pull/push arrows.
 	if [[ -n $prompt_pure_git_arrows ]]; then
-		preprompt_parts+=('%F{$prompt_pure_colors[git:arrow]}${prompt_pure_git_arrows}%f')
+		preprompt_parts+=('%F{$prompt_pure_colors['${vcs_type}':arrow]}${prompt_pure_git_arrows}%f')
 	fi
-	# Git stash symbol (if opted in).
+	# VCS stash symbol (if opted in).
 	if [[ -n $prompt_pure_git_stash ]]; then
-		preprompt_parts+=('%F{$prompt_pure_colors[git:stash]}${PURE_GIT_STASH_SYMBOL:-≡}%f')
+		preprompt_parts+=('%F{$prompt_pure_colors['${vcs_type}':stash]}${PURE_GIT_STASH_SYMBOL:-≡}%f')
 	fi
 
 	# Execution time.
@@ -273,26 +283,100 @@ prompt_pure_async_git_aliases() {
 	print -- ${(j:|:)pullalias}  # Join on pipe, for use in regex.
 }
 
+# Detect which VCS is active in the current directory.
+# Returns "sl" for Sapling, "git" for Git, or empty string for none.
+prompt_pure_detect_vcs() {
+	setopt localoptions noshwordsplit
+
+	local vcs_preference
+	zstyle -s ':prompt:pure:vcs' preference vcs_preference
+
+	# Check for Sapling first (native .sl directory)
+	local sl_root
+	sl_root=$(command sl root 2>/dev/null)
+	if [[ -n $sl_root ]]; then
+		# If user prefers git and we're in a git repo too, use git
+		if [[ $vcs_preference == "git" ]] && command git rev-parse --git-dir &>/dev/null; then
+			print "git"
+			return
+		fi
+		print "sl"
+		return
+	fi
+
+	# Check for Git
+	if command git rev-parse --git-dir &>/dev/null; then
+		print "git"
+		return
+	fi
+
+	# No VCS detected
+	print ""
+}
+
+# Detect current Sapling action (rebase, histedit, graft, merge).
+prompt_pure_sl_action() {
+	setopt localoptions noshwordsplit
+	local sl_dir=$1
+
+	[[ -f "$sl_dir/rebasestate" ]] && { print "rebase"; return }
+	[[ -f "$sl_dir/histeditstate" ]] && { print "histedit"; return }
+	[[ -f "$sl_dir/graftstate" ]] && { print "graft"; return }
+	[[ -f "$sl_dir/merge/state" ]] && { print "merge"; return }
+
+	print ""
+}
+
 prompt_pure_async_vcs_info() {
 	setopt localoptions noshwordsplit
 
-	# Configure `vcs_info` inside an async task. This frees up `vcs_info`
-	# to be used or configured as the user pleases.
-	zstyle ':vcs_info:*' enable git
-	zstyle ':vcs_info:*' use-simple true
-	# Only export four message variables from `vcs_info`.
-	zstyle ':vcs_info:*' max-exports 3
-	# Export branch (%b), Git toplevel (%R), action (rebase/cherry-pick) (%a)
-	zstyle ':vcs_info:git*' formats '%b' '%R' '%a'
-	zstyle ':vcs_info:git*' actionformats '%b' '%R' '%a'
-
-	vcs_info
-
 	local -A info
 	info[pwd]=$PWD
-	info[branch]=${vcs_info_msg_0_//\%/%%}
-	info[top]=$vcs_info_msg_1_
-	info[action]=$vcs_info_msg_2_
+
+	# Detect VCS type
+	local vcs_type
+	vcs_type=$(prompt_pure_detect_vcs)
+	info[vcs]=$vcs_type
+
+	if [[ $vcs_type == "sl" ]]; then
+		# Sapling VCS info
+		local sl_root
+		sl_root=$(command sl root 2>/dev/null)
+		[[ -z $sl_root ]] && { print -r - ${(@kvq)info}; return }
+
+		info[top]=$sl_root
+
+		# Get active bookmark or fall back to short hash
+		local branch
+		branch=$(command sl log -r . -T '{activebookmark}' 2>/dev/null)
+		if [[ -z $branch ]]; then
+			# No active bookmark, use short hash
+			branch=$(command sl log -r . -T '{node|short}' 2>/dev/null)
+		fi
+		info[branch]=${branch//\%/%%}
+
+		# Get current action
+		local sl_dir="$sl_root/.sl"
+		info[action]=$(prompt_pure_sl_action "$sl_dir")
+
+	elif [[ $vcs_type == "git" ]]; then
+		# Git VCS info using vcs_info
+		# Configure `vcs_info` inside an async task. This frees up `vcs_info`
+		# to be used or configured as the user pleases.
+		zstyle ':vcs_info:*' enable git
+		zstyle ':vcs_info:*' use-simple true
+		# Only export four message variables from `vcs_info`.
+		zstyle ':vcs_info:*' max-exports 3
+		# Export branch (%b), Git toplevel (%R), action (rebase/cherry-pick) (%a)
+		zstyle ':vcs_info:git*' formats '%b' '%R' '%a'
+		zstyle ':vcs_info:git*' actionformats '%b' '%R' '%a'
+
+		vcs_info
+
+		info[branch]=${vcs_info_msg_0_//\%/%%}
+		info[top]=$vcs_info_msg_1_
+		info[action]=$vcs_info_msg_2_
+	fi
 
 	print -r - ${(@kvq)info}
 }
@@ -396,6 +480,100 @@ prompt_pure_async_git_stash() {
 	git rev-list --walk-reflogs --count refs/stash
 }
 
+# Sapling dirty check - check if repo has uncommitted changes.
+prompt_pure_async_sl_dirty() {
+	setopt localoptions noshwordsplit
+	local untracked_dirty=$1
+
+	# Prevent interactive prompts
+	export HGPLAIN=1
+
+	local status_flags
+	if [[ $untracked_dirty = 0 ]]; then
+		# Only check tracked files: modified, added, removed, deleted
+		status_flags="-mard"
+	else
+		# Include untracked files
+		status_flags="-mardu"
+	fi
+
+	test -z "$(command sl status $status_flags 2>/dev/null)"
+	return $?
+}
+
+# Sapling fetch (pull) - fetch changes from remote in background.
+prompt_pure_async_sl_fetch() {
+	setopt localoptions noshwordsplit
+
+	# Prevent interactive prompts
+	export HGPLAIN=1
+
+	# Set SSH `BatchMode` to disable all interactive SSH password prompting.
+	export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-"ssh"} -o BatchMode=yes"
+
+	# If gpg-agent is set to handle SSH keys, make sure it doesn't
+	# corrupt the parent TTY.
+	export GPG_TTY=
+
+	# Default return code, which indicates fetch failure.
+	local fail_code=99
+
+	# Guard against all forms of password prompts.
+	setopt localtraps monitor
+
+	# Make sure local HUP trap is unset to allow for signal propagation.
+	trap - HUP
+
+	trap '
+		# Unset trap to prevent infinite loop
+		trap - CHLD
+		if [[ $jobstates = suspended* ]]; then
+			# Set fail code to password prompt and kill the fetch.
+			fail_code=98
+			kill %%
+		fi
+	' CHLD
+
+	# Do sl pull quietly
+	command sl pull --quiet &>/dev/null &
+	wait $! || return $fail_code
+
+	unsetopt monitor
+
+	# Check arrow status after a successful pull.
+	prompt_pure_async_sl_arrows
+}
+
+# Sapling arrows - count draft commits (ahead) relative to remote.
+prompt_pure_async_sl_arrows() {
+	setopt localoptions noshwordsplit
+
+	# Prevent interactive prompts
+	export HGPLAIN=1
+
+	# Count draft commits that are ancestors of current commit
+	# This represents commits that haven't been pushed yet
+	local ahead
+	ahead=$(command sl log -r 'draft() & ancestors(.)' -T 'x' 2>/dev/null | wc -c)
+	ahead=${ahead##*( )}  # Trim leading spaces
+
+	# Behind count requires knowing remote state, which we can't easily get
+	# without a pull. For now, we return 0 for behind.
+	local behind=0
+
+	print "${behind}\t${ahead}"
+}
+
+# Sapling stash (shelve) - count shelved changes.
+prompt_pure_async_sl_stash() {
+	setopt localoptions noshwordsplit
+
+	# Prevent interactive prompts
+	export HGPLAIN=1
+
+	command sl shelve --list 2>/dev/null | wc -l
+}
+
 # Try to lower the priority of the worker so that disk heavy operations
 # like `git status` has less impact on the system responsivity.
 prompt_pure_async_renice() {
@@ -437,7 +615,7 @@ prompt_pure_async_tasks() {
 		# Stop any running async jobs.
 		async_flush_jobs "prompt_pure"
 
-		# Reset Git preprompt variables, switching working tree.
+		# Reset VCS preprompt variables, switching working tree.
 		unset prompt_pure_git_dirty
 		unset prompt_pure_git_last_dirty_check_timestamp
 		unset prompt_pure_git_arrows
@@ -445,12 +623,13 @@ prompt_pure_async_tasks() {
 		unset prompt_pure_git_fetch_pattern
 		prompt_pure_vcs_info[branch]=
 		prompt_pure_vcs_info[top]=
+		prompt_pure_vcs_info[vcs]=
 	fi
 	unset MATCH MBEGIN MEND
 
 	async_job "prompt_pure" prompt_pure_async_vcs_info
 
-	# Only perform tasks inside a Git working tree.
+	# Only perform tasks inside a VCS working tree.
 	[[ -n $prompt_pure_vcs_info[top] ]] || return
 
 	prompt_pure_async_refresh
@@ -459,36 +638,65 @@ prompt_pure_async_tasks() {
 prompt_pure_async_refresh() {
 	setopt localoptions noshwordsplit
 
-	if [[ -z $prompt_pure_git_fetch_pattern ]]; then
-		# We set the pattern here to avoid redoing the pattern check until the
-		# working tree has changed. Pull and fetch are always valid patterns.
-		typeset -g prompt_pure_git_fetch_pattern="pull|fetch"
-		async_job "prompt_pure" prompt_pure_async_git_aliases
-	fi
+	local vcs_type=${prompt_pure_vcs_info[vcs]}
 
-	async_job "prompt_pure" prompt_pure_async_git_arrows
+	if [[ $vcs_type == "sl" ]]; then
+		# Sapling-specific async jobs
+		async_job "prompt_pure" prompt_pure_async_sl_arrows
 
-	# Do not perform `git fetch` if it is disabled or in home folder.
-	if (( ${PURE_GIT_PULL:-1} )) && [[ $prompt_pure_vcs_info[top] != $HOME ]]; then
-		zstyle -t :prompt:pure:git:fetch only_upstream
-		local only_upstream=$((? == 0))
-		async_job "prompt_pure" prompt_pure_async_git_fetch $only_upstream
-	fi
+		# Do not perform `sl pull` if it is disabled or in home folder.
+		if (( ${PURE_SL_PULL:-1} )) && [[ $prompt_pure_vcs_info[top] != $HOME ]]; then
+			async_job "prompt_pure" prompt_pure_async_sl_fetch
+		fi
 
-	# If dirty checking is sufficiently fast,
-	# tell the worker to check it again, or wait for timeout.
-	integer time_since_last_dirty_check=$(( EPOCHSECONDS - ${prompt_pure_git_last_dirty_check_timestamp:-0} ))
-	if (( time_since_last_dirty_check > ${PURE_GIT_DELAY_DIRTY_CHECK:-1800} )); then
-		unset prompt_pure_git_last_dirty_check_timestamp
-		# Check check if there is anything to pull.
-		async_job "prompt_pure" prompt_pure_async_git_dirty ${PURE_GIT_UNTRACKED_DIRTY:-1}
-	fi
+		# If dirty checking is sufficiently fast,
+		# tell the worker to check it again, or wait for timeout.
+		integer time_since_last_dirty_check=$(( EPOCHSECONDS - ${prompt_pure_git_last_dirty_check_timestamp:-0} ))
+		if (( time_since_last_dirty_check > ${PURE_SL_DELAY_DIRTY_CHECK:-1800} )); then
+			unset prompt_pure_git_last_dirty_check_timestamp
+			async_job "prompt_pure" prompt_pure_async_sl_dirty ${PURE_SL_UNTRACKED_DIRTY:-1}
+		fi
 
-	# If stash is enabled, tell async worker to count stashes
-	if zstyle -t ":prompt:pure:git:stash" show; then
-		async_job "prompt_pure" prompt_pure_async_git_stash
+		# If stash (shelve) is enabled, tell async worker to count shelved changes
+		if zstyle -t ":prompt:pure:sl:stash" show; then
+			async_job "prompt_pure" prompt_pure_async_sl_stash
+		else
+			unset prompt_pure_git_stash
+		fi
+
 	else
-		unset prompt_pure_git_stash
+		# Git-specific async jobs (default)
+		if [[ -z $prompt_pure_git_fetch_pattern ]]; then
+			# We set the pattern here to avoid redoing the pattern check until the
+			# working tree has changed. Pull and fetch are always valid patterns.
+			typeset -g prompt_pure_git_fetch_pattern="pull|fetch"
+			async_job "prompt_pure" prompt_pure_async_git_aliases
+		fi
+
+		async_job "prompt_pure" prompt_pure_async_git_arrows
+
+		# Do not perform `git fetch` if it is disabled or in home folder.
+		if (( ${PURE_GIT_PULL:-1} )) && [[ $prompt_pure_vcs_info[top] != $HOME ]]; then
+			zstyle -t :prompt:pure:git:fetch only_upstream
+			local only_upstream=$((? == 0))
+			async_job "prompt_pure" prompt_pure_async_git_fetch $only_upstream
+		fi
+
+		# If dirty checking is sufficiently fast,
+		# tell the worker to check it again, or wait for timeout.
+		integer time_since_last_dirty_check=$(( EPOCHSECONDS - ${prompt_pure_git_last_dirty_check_timestamp:-0} ))
+		if (( time_since_last_dirty_check > ${PURE_GIT_DELAY_DIRTY_CHECK:-1800} )); then
+			unset prompt_pure_git_last_dirty_check_timestamp
+			# Check check if there is anything to pull.
+			async_job "prompt_pure" prompt_pure_async_git_dirty ${PURE_GIT_UNTRACKED_DIRTY:-1}
+		fi
+
+		# If stash is enabled, tell async worker to count stashes
+		if zstyle -t ":prompt:pure:git:stash" show; then
+			async_job "prompt_pure" prompt_pure_async_git_stash
+		else
+			unset prompt_pure_git_stash
+		fi
 	fi
 }
 
@@ -544,7 +752,7 @@ prompt_pure_async_callback() {
 				# The path has changed since the check started, abort.
 				return
 			fi
-			# Check if Git top-level has changed.
+			# Check if VCS top-level has changed.
 			if [[ $info[top] = $prompt_pure_vcs_info[top] ]]; then
 				# If the stored pwd is part of $PWD, $PWD is shorter and likelier
 				# to be top-level, so we update pwd.
@@ -552,19 +760,20 @@ prompt_pure_async_callback() {
 					prompt_pure_vcs_info[pwd]=$PWD
 				fi
 			else
-				# Store $PWD to detect if we (maybe) left the Git path.
+				# Store $PWD to detect if we (maybe) left the VCS path.
 				prompt_pure_vcs_info[pwd]=$PWD
 			fi
 			unset MATCH MBEGIN MEND
 
-			# The update has a Git top-level set, which means we just entered a new
-			# Git directory. Run the async refresh tasks.
+			# The update has a VCS top-level set, which means we just entered a new
+			# VCS directory. Run the async refresh tasks.
 			[[ -n $info[top] ]] && [[ -z $prompt_pure_vcs_info[top] ]] && prompt_pure_async_refresh
 
-			# Always update branch, top-level and stash.
+			# Always update branch, top-level, action and vcs type.
 			prompt_pure_vcs_info[branch]=$info[branch]
 			prompt_pure_vcs_info[top]=$info[top]
 			prompt_pure_vcs_info[action]=$info[action]
+			prompt_pure_vcs_info[vcs]=$info[vcs]
 
 			do_render=1
 			;;
@@ -623,6 +832,51 @@ prompt_pure_async_callback() {
 			esac
 			;;
 		prompt_pure_async_git_stash)
+			local prev_stash=$prompt_pure_git_stash
+			typeset -g prompt_pure_git_stash=$output
+			[[ $prev_stash != $prompt_pure_git_stash ]] && do_render=1
+			;;
+		prompt_pure_async_sl_dirty)
+			# Sapling dirty check - same handling as git dirty
+			local prev_dirty=$prompt_pure_git_dirty
+			if (( code == 0 )); then
+				unset prompt_pure_git_dirty
+			else
+				typeset -g prompt_pure_git_dirty="*"
+			fi
+
+			[[ $prev_dirty != $prompt_pure_git_dirty ]] && do_render=1
+
+			# When dirty check is slow, cache the timestamp for color indication.
+			(( $exec_time > 5 )) && prompt_pure_git_last_dirty_check_timestamp=$EPOCHSECONDS
+			;;
+		prompt_pure_async_sl_fetch|prompt_pure_async_sl_arrows)
+			# Sapling arrows - same handling as git arrows
+			# `prompt_pure_async_sl_fetch` executes `prompt_pure_async_sl_arrows`
+			# after a successful pull.
+			case $code in
+				0)
+					local REPLY
+					prompt_pure_check_git_arrows ${(ps:\t:)output}
+					if [[ $prompt_pure_git_arrows != $REPLY ]]; then
+						typeset -g prompt_pure_git_arrows=$REPLY
+						do_render=1
+					fi
+					;;
+				99|98)
+					# Sapling fetch failed.
+					;;
+				*)
+					# Non-zero exit status, clear arrows if set.
+					if [[ -n $prompt_pure_git_arrows ]]; then
+						unset prompt_pure_git_arrows
+						do_render=1
+					fi
+					;;
+			esac
+			;;
+		prompt_pure_async_sl_stash)
+			# Sapling shelve count - same handling as git stash
 			local prev_stash=$prompt_pure_git_stash
 			typeset -g prompt_pure_git_stash=$output
 			[[ $prev_stash != $prompt_pure_git_stash ]] && do_render=1
@@ -836,6 +1090,12 @@ prompt_pure_setup() {
 		git:branch:cached    red
 		git:action           yellow
 		git:dirty            218
+		sl:arrow             cyan
+		sl:stash             cyan
+		sl:branch            242
+		sl:branch:cached     red
+		sl:action            yellow
+		sl:dirty             218
 		host                 242
 		path                 blue
 		prompt:error         red
